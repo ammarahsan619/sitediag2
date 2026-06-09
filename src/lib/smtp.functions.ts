@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import * as net from "net";
 
 export interface SmtpReport {
   domain: string;
@@ -50,43 +51,60 @@ async function getPrimaryMx(domain: string): Promise<string | null> {
   return parsed[0]?.h ?? null;
 }
 
-interface CfSocket {
-  readable: ReadableStream<Uint8Array>;
-  writable: WritableStream<Uint8Array>;
-  close(): Promise<void>;
-}
+function smtpConnect(host: string, port: number): Promise<{ banner: string; ehlo: string }> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host, port, timeout: 8000 });
+    let buffer = "";
+    let stage: "banner" | "ehlo" | "quit" = "banner";
+    let banner = "";
+    let ehlo = "";
 
-async function readUntilTimeout(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  timeoutMs: number,
-): Promise<string> {
-  const decoder = new TextDecoder();
-  let result = "";
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const remaining = Math.max(50, deadline - Date.now());
-    const timer = new Promise<{ done: true; value?: undefined }>((resolve) =>
-      setTimeout(() => resolve({ done: true }), remaining),
-    );
-    const race = await Promise.race([reader.read(), timer]);
-    if (!race || race.done) break;
-    if (race.value) {
-      result += decoder.decode(race.value, { stream: true });
-      // SMTP responses end with "XYZ \r\n" (space after code = final line)
-      if (/\r?\n\d{3} [^\r\n]*\r?\n?$/.test(result) || /\r\n\d{3} /.test(result)) {
-        // give a small grace period for trailing chunks
-        const grace = await Promise.race([
-          reader.read(),
-          new Promise<{ done: true; value?: undefined }>((r) => setTimeout(() => r({ done: true }), 60)),
-        ]);
-        if (grace && !grace.done && grace.value) {
-          result += decoder.decode(grace.value, { stream: true });
-        }
-        break;
+    const timeout = setTimeout(() => {
+      socket.destroy();
+      reject(new Error("SMTP connection timed out"));
+    }, 10000);
+
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString();
+
+      const isComplete = /\r?\n\d{3} [^\r\n]*\r?\n?$/.test(buffer) || /\r\n\d{3} /.test(buffer);
+      if (!isComplete && buffer.split("\n").length < 2) return;
+
+      if (stage === "banner") {
+        banner = buffer.trim();
+        buffer = "";
+        stage = "ehlo";
+        socket.write("EHLO sitediag.test\r\n");
+      } else if (stage === "ehlo") {
+        ehlo = buffer.trim();
+        buffer = "";
+        stage = "quit";
+        socket.write("QUIT\r\n");
+      } else if (stage === "quit") {
+        clearTimeout(timeout);
+        socket.destroy();
+        resolve({ banner, ehlo });
       }
-    }
-  }
-  return result;
+    });
+
+    socket.on("timeout", () => {
+      socket.destroy();
+      reject(new Error("SMTP connection timed out"));
+    });
+
+    socket.on("error", (err) => {
+      clearTimeout(timeout);
+      reject(err);
+    });
+
+    socket.on("close", () => {
+      clearTimeout(timeout);
+      if (stage !== "quit") {
+        if (banner && ehlo) resolve({ banner, ehlo });
+        else reject(new Error("Connection closed before SMTP handshake completed"));
+      }
+    });
+  });
 }
 
 export const runSmtpTest = createServerFn({ method: "POST" })
@@ -124,40 +142,8 @@ export const runSmtpTest = createServerFn({ method: "POST" })
       };
     }
 
-    let socket: CfSocket | null = null;
     try {
-      // @ts-expect-error - cloudflare:sockets is a workerd runtime module
-      const sockets = (await import("cloudflare:sockets")) as {
-        connect: (addr: string | { hostname: string; port: number }) => CfSocket;
-      };
-      socket = sockets.connect({ hostname: mxHost, port });
-      const reader = socket.readable.getReader();
-      const writer = socket.writable.getWriter();
-      const encoder = new TextEncoder();
-
-      const banner = (await readUntilTimeout(reader, 5000)).trim();
-      if (!banner) throw new Error("No banner received from SMTP server");
-
-      await writer.write(encoder.encode("EHLO sitediag.test\r\n"));
-      const ehlo = (await readUntilTimeout(reader, 5000)).trim();
-
-      await writer.write(encoder.encode("QUIT\r\n"));
-      try {
-        await readUntilTimeout(reader, 1000);
-      } catch {
-        /* ignore */
-      }
-
-      try {
-        await writer.close();
-      } catch {
-        /* ignore */
-      }
-      try {
-        reader.releaseLock();
-      } catch {
-        /* ignore */
-      }
+      const { banner, ehlo } = await smtpConnect(mxHost, port);
 
       const supportsStartTls = /\bSTARTTLS\b/i.test(ehlo);
       const authLine = ehlo.split(/\r?\n/).find((l) => /AUTH\b/i.test(l)) ?? "";
@@ -205,13 +191,5 @@ export const runSmtpTest = createServerFn({ method: "POST" })
         summary: `Could not connect to ${mxHost}:${port}. The server may be blocking outbound connections or the MX is unreachable.`,
         severity: "critical",
       };
-    } finally {
-      if (socket) {
-        try {
-          await socket.close();
-        } catch {
-          /* ignore */
-        }
-      }
     }
   });
